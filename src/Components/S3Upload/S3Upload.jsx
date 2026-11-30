@@ -26,6 +26,12 @@ import "./S3Upload.css";
 import {initiateProcessing, clearProcessingState, addProcessingStatus, updateProcessingStatus, processingFinished} from "../../actions/appStateActions";
 import {enqueueAppNotification} from "../../actions/notificationActions";
 
+// The processor Lambda only writes an "Error" status from inside its handler.
+// If it is killed first (out of memory, init timeout), the status stays at
+// "Processing" forever. Stop waiting after this long and report an error.
+// The Lambda timeout is 300 s and S3 async invocations retry up to 2 times,
+// so a run that will succeed finishes well within 20 minutes.
+const PROCESSING_TIMEOUT_MS = 20 * 60 * 1000;
 
 
 
@@ -56,6 +62,7 @@ class S3Upload extends Component {
             isProcessing: false,
             loadingProgress: 0,
             loadingInterval: null,
+            processingDeadline: null,
             displaySpecificPages: false,
             pageOption: "all",
             pageFilter: "none",
@@ -98,9 +105,10 @@ class S3Upload extends Component {
     componentDidUpdate(prevProps) {
         if (this.props.isProcessingFinished !== prevProps.isProcessingFinished) {
             if (this.props.isProcessingFinished) {
-                const {loadingInterval} = this.state;
+                const {loadingInterval, processingDeadline} = this.state;
                 const {clearProcessingState} = this.props;
                 clearInterval(loadingInterval);
+                clearTimeout(processingDeadline);
                 // set loadingProgess
                 this.setState({
                     loadingProgress: 100,
@@ -115,9 +123,10 @@ class S3Upload extends Component {
 
         if (this.props.status !== prevProps.status) {
             if (this.props.status.status === "Error") {
-                const {loadingInterval} = this.state;
+                const {loadingInterval, processingDeadline} = this.state;
                 const {clearProcessingState, enqueueAppNotification, processingFinished} = this.props;
                 clearInterval(loadingInterval);
+                clearTimeout(processingDeadline);
                 this.setState({
                     loadingProgress: 0,
                     isProcessing: false,
@@ -132,6 +141,12 @@ class S3Upload extends Component {
                 })
             }
         }
+    }
+
+    componentWillUnmount() {
+        const {loadingInterval, processingDeadline} = this.state;
+        clearInterval(loadingInterval);
+        clearTimeout(processingDeadline);
     }
 
     // validate file type
@@ -188,6 +203,7 @@ class S3Upload extends Component {
         const key = `${keyName}${extension && '.'}${extension}`;
         addProcessingStatus({id: key, status: "Uploading", expirationTime: Math.floor(new Date().getTime()/1000.0) + 604800});
         const thisState = this;
+        let uploadFailed = false;
         uploadData({
             key: key,
             data: file,
@@ -218,15 +234,25 @@ class S3Upload extends Component {
                 }).result;
             },
             (err) => {
+                uploadFailed = true;
                 updateProcessingStatus({id: key, status: "Error", errorMessage: "File processing error occurred: " + err.message});
-                return alert('Error uploading file: ', err.message);
+                alert('Error uploading file: ' + err.message);
+                throw err;
             }
         ).then(() => {
-            this.setProcessingTimeout();
+            this.setProcessingTimeout(key);
             this.setState({
                 displayFileOptions: false,
                 fileName: "",
             });
+        }).catch((err) => {
+            // The file upload failure is already reported above. Anything else
+            // (e.g. the file_info upload failing) would otherwise leave the UI
+            // stuck at "Processing", because the backend is never triggered.
+            if (!uploadFailed) {
+                console.log("Error submitting file for processing: ", err);
+                updateProcessingStatus({id: key, status: "Error", errorMessage: "Could not submit file for processing: " + err.message});
+            }
         });
     }
 
@@ -265,10 +291,21 @@ class S3Upload extends Component {
         } else return pageFilter === "none";
     }
 
-    setProcessingTimeout = () => {
+    setProcessingTimeout = (key) => {
         let loadingInterval = window.setInterval(setProgressBar, 4800);
+        // Cleared when processing finishes or errors (see componentDidUpdate).
+        // Reporting "Error" here reuses the normal error path: it stops polling,
+        // resets the form, shows a notification and persists the status.
+        const processingDeadline = window.setTimeout(() => {
+            this.props.updateProcessingStatus({
+                id: key,
+                status: "Error",
+                errorMessage: "Processing did not finish within " + (PROCESSING_TIMEOUT_MS / 60000) + " minutes. The backend may have failed; please try again or contact your administrator.",
+            });
+        }, PROCESSING_TIMEOUT_MS);
         this.setState({
             loadingInterval: loadingInterval,
+            processingDeadline: processingDeadline,
         })
         const that = this;
         function setProgressBar() {
